@@ -254,6 +254,7 @@ test("run-linux.sh syncs the smoke scripts to the lab host and forwards the rele
   assert.equal(runs.length, 1);
   assert.ok(existsSync(join(ssh.home, "test-lab/runs", runs[0], "repo/scripts/linux/smoke-gpui.mjs")));
   assert.ok(existsSync(join(ssh.home, "test-lab/runs", runs[0], "repo/scripts/verify-packaged-features.mjs")));
+  assert.ok(existsSync(join(ssh.home, "test-lab/runs", runs[0], "repo/scripts/lib/instance.mjs")));
   const args = ssh.forwarded();
   assert.deepEqual(args.slice(0, 2), ["--out", `test-lab/runs/${runs[0]}/out`]);
   for (const [flag, value] of [["--release", "v0.2.51-nightly.3"], ["--expected-version", "0.2.51-nightly.3"], ["--modes", "x11,wayland"], ["--run-id", runs[0]]]) {
@@ -270,6 +271,7 @@ test("run-linux.sh ships the smoke script's sibling modules into the guest in th
   assert.ok(guestCopy, "run-linux.sh has one guest script copy");
   const shipped = guestCopy[1].trim().split(/\s+/);
   assert.ok(shipped.includes("scripts/linux"));
+  assert.ok(shipped.includes("scripts/lib"));
   const smoke = readFileSync(join(here, "../linux/smoke-gpui.mjs"), "utf8");
   const siblings = [...smoke.matchAll(/from "\.\.\/([^"]+)"/g)].map((match) => `scripts/${match[1]}`);
   assert.ok(siblings.length > 0, "smoke-gpui.mjs keeps at least one sibling import");
