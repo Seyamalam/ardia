@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.IntentSender
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
@@ -19,6 +20,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.ardia.android.browse.Browser
+import com.ardia.android.browse.FileUploads
+import com.ardia.android.browse.PrivateScreen
 import com.ardia.android.browse.SearchOrigin
 import com.ardia.android.share.PhoneSpaces
 import com.ardia.android.system.IncomingLinks
@@ -28,14 +31,15 @@ import com.ardia.android.telemetry.NativeTelemetry
 import com.ardia.appmodel.SystemLink
 import com.ardia.android.ui.AppRoot
 import com.ardia.android.ui.ElementZapLayer
+import com.ardia.android.ui.KeyboardKeepsItsField
 import com.ardia.android.update.AppUpdates
 import com.ardia.browser.PageMediaFloat
-import com.ardia.browser.PageRequest
 import com.ardia.mobile.TabOrigin
 import com.ardia.mobile.validateExternalUrl
 import com.ardia.phone.HostTrips
 import com.ardia.phone.InsetHold
 import com.ardia.phone.NativePictureInPicture
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -43,7 +47,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val app get() = application as ArdiaRustApp
     private var browser: Browser? = null
-    private var choosing: PageRequest? = null
+    private val drawn = MutableStateFlow(false)
 
     @Volatile
     private var away = false
@@ -55,25 +59,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val chooseFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        val request = choosing ?: return@registerForActivityResult
-        choosing = null
-        request.answer(if (uris.isNullOrEmpty()) PageRequest.Answer.Dismissed else PageRequest.Answer.Files(uris))
-    }
+    private val uploads = FileUploads(this)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        preferHighRefreshRate()
         if (savedInstanceState == null) app.pendingIntent.value = intent
         NativePictureInPicture.created(this)
-        AppUpdates.noteLaunchIntent(this, intent)
+        if (AppUpdates.noteLaunchIntent(this, intent)) app.launchSearchDecided = true
         setContent {
-            Box(Modifier.fillMaxSize()) {
-                AppRoot(app, ::chooseFor)
-                ElementZapLayer(app)
+            KeyboardKeepsItsField {
+                Box(Modifier.fillMaxSize()) {
+                    AppRoot(app, uploads::choose, onDrawn = { drawn.value = true })
+                    ElementZapLayer(app)
+                }
             }
         }
-        AppIcons.markTask(this)
+        InsetHold.install(this)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 val handled = browser?.back() ?: false
@@ -89,12 +92,18 @@ class MainActivity : ComponentActivity() {
     private fun attach(ready: Browser) {
         browser = ready
         ready.attachActivity(this)
-        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) ready.engine.hostStarted()
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            ready.engine.hostStarted()
+            ready.becameActive()
+        }
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) ready.engine.enterFront()
+        lifecycleScope.launch { PrivateScreen.shown(ready).collect { PrivateScreen.hideFromRecents(this@MainActivity, it) } }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch { ready.externalLinks.collect(::openOutside) }
                 app.settled.first { it }
+                AppIcons.markTask(this@MainActivity)
+                if (app.opensSearchOnLaunch(ready, drawn)) ready.newTab()
                 app.pendingIntent.collect { next ->
                     if (next != null) {
                         app.pendingIntent.value = null
@@ -102,19 +111,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-        }
-    }
-
-    private fun chooseFor(request: PageRequest) {
-        val kind = request.kind as? PageRequest.Kind.FileChooser ?: return
-        choosing?.dismiss()
-        choosing = request
-        val types = kind.acceptTypes.filter { it.contains('/') }.ifEmpty { listOf("*/*") }
-        try {
-            chooseFiles.launch(types.toTypedArray())
-        } catch (error: ActivityNotFoundException) {
-            choosing = null
-            request.dismiss()
         }
     }
 
@@ -142,7 +138,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        AppUpdates.noteLaunchIntent(this, intent)
+        if (AppUpdates.noteLaunchIntent(this, intent)) app.launchSearchDecided = true
         app.pendingIntent.value = intent
     }
 
@@ -220,8 +216,7 @@ class MainActivity : ComponentActivity() {
             is LinkAction.Tray -> {
                 dismissCovers(ready)
                 ready.showStart()
-                ready.setIncognito(action.incognito)
-                ready.openSearch(SearchOrigin.Start, action.query)
+                if (ready.setIncognito(action.incognito)) ready.openSearch(SearchOrigin.Start, action.query)
             }
             LinkAction.Voice -> {
                 dismissCovers(ready)
@@ -276,10 +271,12 @@ class MainActivity : ComponentActivity() {
         away = false
         super.onStart()
         browser?.engine?.hostStarted()
+        browser?.becameActive()
     }
 
     override fun onResume() {
         super.onResume()
+        preferHighRefreshRate()
         HostTrips.returned()
         NativePictureInPicture.resumed(this)
         AppUpdates.cameToFront(this)
@@ -313,5 +310,19 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         browser?.detachActivity(this)
         super.onDestroy()
+    }
+
+    private fun preferHighRefreshRate() {
+        val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else null
+        val current = activeDisplay?.mode ?: return
+        val best = activeDisplay.supportedModes
+            .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+            .maxByOrNull { it.refreshRate }
+            ?: return
+        val params = window.attributes
+        if (params.preferredDisplayModeId == best.modeId && params.preferredRefreshRate == best.refreshRate) return
+        params.preferredDisplayModeId = best.modeId
+        params.preferredRefreshRate = best.refreshRate
+        window.attributes = params
     }
 }

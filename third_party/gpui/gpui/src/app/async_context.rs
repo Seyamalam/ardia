@@ -12,6 +12,12 @@ use std::{future::Future, rc::Weak};
 
 use super::{Context, WeakEntity, poll_while_app_unborrowed};
 
+pub(crate) enum AppAccessError {
+    Released,
+    Quitting,
+    Borrowed,
+}
+
 /// An async-friendly version of [App] with a static lifetime so it can be held across `await` points in async code.
 /// You're provided with an instance when calling [App::spawn], and you can also create one with [App::to_async].
 ///
@@ -32,6 +38,19 @@ impl AsyncApp {
             .expect("app was released before async operation completed")
     }
 
+    #[track_caller]
+    pub(crate) fn try_update<R>(
+        &self,
+        update: impl FnOnce(&mut App) -> R,
+    ) -> Result<R, AppAccessError> {
+        let app = self.app.upgrade().ok_or(AppAccessError::Released)?;
+        if app.quitting.get() {
+            return Err(AppAccessError::Quitting);
+        }
+        let mut lock = app.try_borrow_mut().map_err(|_| AppAccessError::Borrowed)?;
+        Ok(lock.update(update))
+    }
+
     pub(crate) fn peek_window<R>(
         &self,
         window: AnyWindowHandle,
@@ -39,7 +58,7 @@ impl AsyncApp {
     ) -> Option<R> {
         let app = self.app.upgrade()?;
         let lock = app.app.try_borrow().ok()?;
-        if lock.quitting {
+        if lock.quitting.get() {
             return None;
         }
         let window = lock.windows.get(window.id)?.as_deref()?;
@@ -105,7 +124,7 @@ impl AppContext for AsyncApp {
     {
         let app = self.app.upgrade().context("app was released")?;
         let mut lock = app.try_borrow_mut()?;
-        if lock.quitting {
+        if lock.quitting.get() {
             bail!("app is quitting");
         }
         lock.update_window(window, f)
@@ -119,7 +138,7 @@ impl AppContext for AsyncApp {
     ) -> Option<R> {
         let app = self.app.upgrade()?;
         let mut lock = app.try_borrow_mut().ok()?;
-        if lock.quitting {
+        if lock.quitting.get() {
             return None;
         }
         lock.with_window(entity_id, f)
@@ -135,7 +154,7 @@ impl AppContext for AsyncApp {
     {
         let app = self.app.upgrade().context("app was released")?;
         let lock = app.borrow();
-        if lock.quitting {
+        if lock.quitting.get() {
             bail!("app is quitting");
         }
         lock.read_window(window, read)
@@ -220,7 +239,7 @@ impl AsyncApp {
     {
         let app = self.app();
         let mut lock = app.borrow_mut();
-        if lock.quitting {
+        if lock.quitting.get() {
             bail!("app is quitting");
         }
         lock.open_window(options, build_root_view)
@@ -235,7 +254,7 @@ impl AsyncApp {
         R: 'static,
     {
         let mut cx = self.clone();
-        self.foreground_executor.spawn(
+        self.foreground_executor.spawn_boxed(
             poll_while_app_unborrowed(self.app.clone(), async move { f(&mut cx).await })
                 .boxed_local(),
         )
@@ -264,7 +283,7 @@ impl AsyncApp {
     pub fn try_read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> Option<R> {
         let app = self.app();
         let app = app.borrow_mut();
-        if app.quitting {
+        if app.quitting.get() {
             return None;
         }
         Some(read(app.try_global()?, &app))
@@ -299,9 +318,22 @@ impl AsyncApp {
         f: Callback,
     ) -> gpui_util::Deferred<impl FnOnce() + use<T, Callback>> {
         let entity = entity.clone();
-        let mut cx = self.clone();
+        let cx = self.clone();
         gpui_util::defer(move || {
-            entity.update(&mut cx, f).ok();
+            let mut callback = Some(f);
+            let result = cx.try_update(|cx| {
+                if let Some(callback) = callback.take() {
+                    entity.update(cx, callback).ok();
+                }
+            });
+            if let Err(AppAccessError::Borrowed) = result
+                && let Some(callback) = callback
+            {
+                cx.spawn(async move |cx| {
+                    cx.try_update(|cx| entity.update(cx, callback).ok()).ok();
+                })
+                .detach();
+            }
         })
     }
 }
@@ -319,6 +351,12 @@ pub struct AsyncWindowContext {
 impl AsyncWindowContext {
     pub(crate) fn new_context(app: AsyncApp, window: AnyWindowHandle) -> Self {
         Self { app, window }
+    }
+
+    fn update_for_entity_creation<R>(&self, create: impl FnOnce(&mut App) -> R) -> R {
+        let app = self.app.app();
+        let mut app = app.borrow_mut();
+        app.with_creation_window(Some(self.window.window_id()), |_, cx| create(cx))
     }
 
     /// Get the handle of the window this context is associated with.
@@ -384,7 +422,7 @@ impl AsyncWindowContext {
         R: 'static,
     {
         let mut cx = self.clone();
-        self.foreground_executor.spawn(
+        self.foreground_executor.spawn_boxed(
             poll_while_app_unborrowed(self.app.app.clone(), async move { f(&mut cx).await })
                 .boxed_local(),
         )
@@ -416,21 +454,7 @@ impl AppContext for AsyncWindowContext {
     where
         T: 'static,
     {
-        let mut build_entity = Some(build_entity);
-        match self.app.update_window(self.window, |_, _, cx| {
-            cx.new(
-                build_entity
-                    .take()
-                    .expect("build_entity is taken exactly once"),
-            )
-        }) {
-            Ok(entity) => entity,
-            Err(_) => self.app.new(
-                build_entity
-                    .take()
-                    .expect("update_window returned Err without invoking the closure"),
-            ),
-        }
+        self.update_for_entity_creation(|cx| cx.new(build_entity))
     }
 
     fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
@@ -442,19 +466,7 @@ impl AppContext for AsyncWindowContext {
         reservation: Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
-        let mut args = Some((reservation, build_entity));
-        match self.app.update_window(self.window, |_, _, cx| {
-            let (reservation, build_entity) = args.take().expect("args are taken exactly once");
-            cx.insert_entity(reservation, build_entity)
-        }) {
-            Ok(entity) => entity,
-            Err(_) => {
-                let (reservation, build_entity) = args
-                    .take()
-                    .expect("update_window returned Err without invoking the closure");
-                self.app.insert_entity(reservation, build_entity)
-            }
-        }
+        self.update_for_entity_creation(|cx| cx.insert_entity(reservation, build_entity))
     }
 
     #[inline(always)]
